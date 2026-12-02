@@ -20,11 +20,25 @@ import (
 const (
 	managedReservationVerifiedKey = "managed_reservation_verified"
 	maxManagedVisionImages        = 8
+	maxManagedImageRefCount       = 4
 	maxManagedImageDecodedBytes   = 4 * 1024 * 1024
 	managedVisionTokensPerImage   = 4096
 )
 
-var inlineImageDataURIPattern = regexp.MustCompile(`^data:image/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$`)
+var (
+	inlineImageDataURIPattern       = regexp.MustCompile(`^data:image/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$`)
+	allowedManagedImageTopLevelKeys = map[string]struct{}{
+		"model":           {},
+		"prompt":          {},
+		"n":               {},
+		"size":            {},
+		"response_format": {},
+		"quality":         {},
+		"style":           {},
+		"user":            {},
+		"image":           {},
+	}
+)
 
 // Called before any upstream request. An unregistered token keeps its original
 // behavior; once root binds it to managed billing, every call needs a permit.
@@ -71,6 +85,14 @@ func enforceManagedReservation(c *gin.Context) error {
 	var body map[string]any
 	if common.Unmarshal(raw, &body) != nil {
 		return fmt.Errorf("invalid managed body")
+	}
+
+	permitPath := permit.RequestPath
+	if permitPath == "" {
+		permitPath = "/v1/chat/completions"
+	}
+	if permitPath != path {
+		return fmt.Errorf("managed permit path mismatch")
 	}
 
 	switch path {
@@ -123,8 +145,8 @@ func enforceManagedReservation(c *gin.Context) error {
 		if body["model"] != permit.Model || imageCount < 1 || imageCount > 16 || math.Trunc(imageCount) != imageCount || int(imageCount) > permit.ImageCount || permit.ImageCount < 1 {
 			return fmt.Errorf("managed request exceeds bounded image permit")
 		}
-		if hasDisallowedImageReference(body) {
-			return fmt.Errorf("external image reference is not permitted for managed image generation")
+		if err := validateManagedImageBody(body); err != nil {
+			return err
 		}
 		quote, err := managedImageReservation(permit.Model, tokenID, permit.ImageCount)
 		if err != nil {
@@ -244,34 +266,34 @@ func isValidBoundedInlineImage(rawURL string) bool {
 	return len(decoded) <= maxManagedImageDecodedBytes
 }
 
-func hasDisallowedImageReference(body map[string]any) bool {
-	for _, key := range []string{"image", "images"} {
-		val, exists := body[key]
-		if !exists || val == nil {
-			continue
+func validateManagedImageBody(body map[string]any) error {
+	if body == nil {
+		return fmt.Errorf("invalid managed body")
+	}
+	for key := range body {
+		if _, allowed := allowedManagedImageTopLevelKeys[key]; !allowed {
+			return fmt.Errorf("unsupported parameter %q for managed image generation", key)
 		}
-		switch typed := val.(type) {
+	}
+	if imgVal, exists := body["image"]; exists {
+		switch typed := imgVal.(type) {
 		case string:
-			if strings.TrimSpace(typed) == "" {
-				continue
-			}
-			if !isValidInlineImageDataPrefix(typed) {
-				return true
+			if !isValidBoundedInlineImage(typed) {
+				return fmt.Errorf("invalid or external image reference is not permitted for managed image generation")
 			}
 		case []any:
+			if len(typed) < 1 || len(typed) > maxManagedImageRefCount {
+				return fmt.Errorf("managed image reference count must be between 1 and %d", maxManagedImageRefCount)
+			}
 			for _, item := range typed {
 				s, ok := item.(string)
-				if !ok || !isValidInlineImageDataPrefix(s) {
-					return true
+				if !ok || !isValidBoundedInlineImage(s) {
+					return fmt.Errorf("invalid or external image reference is not permitted for managed image generation")
 				}
 			}
 		default:
-			return true
+			return fmt.Errorf("invalid or external image reference is not permitted for managed image generation")
 		}
 	}
-	return false
-}
-
-func isValidInlineImageDataPrefix(raw string) bool {
-	return inlineImageDataURIPattern.MatchString(raw)
+	return nil
 }

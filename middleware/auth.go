@@ -629,11 +629,11 @@ func TokenAuth() func(c *gin.Context) {
 			abortWithOpenAiMessage(c, http.StatusServiceUnavailable, "Managed authorization unavailable")
 			return
 		}
-			managedPathAllowed := c.Request.URL.Path == "/v1/chat/completions" || c.Request.URL.Path == "/v1/images/generations"
-			if managed && !(c.Request.Method == http.MethodPost && managedPathAllowed && c.Request.URL.RawQuery == "" && common.IsValidClientRequestId(c.GetString(common.ClientRequestIdKey))) {
-				abortWithOpenAiMessage(c, http.StatusForbidden, "Managed token requires a bounded chat admission")
-				return
-			}
+		managedPathAllowed := c.Request.URL.Path == "/v1/chat/completions" || c.Request.URL.Path == "/v1/images/generations"
+		if managed && !(c.Request.Method == http.MethodPost && managedPathAllowed && c.Request.URL.RawQuery == "" && common.IsValidClientRequestId(c.GetString(common.ClientRequestIdKey))) {
+			abortWithOpenAiMessage(c, http.StatusForbidden, "Managed token requires a bounded admission")
+			return
+		}
 
 		err = SetupContextForToken(c, token, parts...)
 		if err != nil {

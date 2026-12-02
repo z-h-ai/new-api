@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -36,16 +38,16 @@ func setupManagedImageTestEnv(t *testing.T) (*model.User, *model.Token) {
 		ManagedReservationRequired: true,
 	}
 	require.NoError(t, db.Create(&token).Error)
-	require.NoError(t, model.UpdateOption("ModelPrice", `{"seedream-5":0.04,"zero-img":0}`))
-	require.NoError(t, model.UpdateOption("billing_setting.billing_expr", `{"vision-model":"p*0.8+c*2.8"}`))
-	require.NoError(t, model.UpdateOption("billing_setting.billing_mode", `{"vision-model":"tiered_expr"}`))
+	require.NoError(t, model.UpdateOption("ModelPrice", `{"seedream-5":0.04,"zero-img":0,"dall-e-3":0.04,"tiered-img":0.04}`))
+	require.NoError(t, model.UpdateOption("billing_setting.billing_expr", `{"vision-model":"p*0.8+c*2.8","tiered-img":"p*0.8+c*2.8"}`))
+	require.NoError(t, model.UpdateOption("billing_setting.billing_mode", `{"vision-model":"tiered_expr","tiered-img":"tiered_expr"}`))
 	return &user, &token
 }
 
 func TestManagedImageReservationQuote(t *testing.T) {
 	_, token := setupManagedImageTestEnv(t)
 
-	// Success via managedImageReservation
+	// Success via managedImageReservation with exact native_quota assertion
 	quote, err := managedImageReservation("seedream-5", token.Id, 2)
 	require.NoError(t, err)
 	require.Equal(t, "image", quote["kind"])
@@ -54,7 +56,10 @@ func TestManagedImageReservationQuote(t *testing.T) {
 	require.Equal(t, 0, quote["max_output_tokens"])
 	require.Equal(t, "seedream-5", quote["billing_model"])
 	require.NotEmpty(t, quote["expression_hash"])
-	require.Greater(t, quote["native_quota"].(int), 0)
+	ratio := quote["group_ratio"].(float64)
+	wantQuota, err := common.QuotaRoundStrict(math.Ceil(0.04 * 2 * common.QuotaPerUnit * ratio))
+	require.NoError(t, err)
+	require.Equal(t, wantQuota, quote["native_quota"].(int))
 
 	// Missing ModelPrice
 	_, err = managedImageReservation("unknown-image-model", token.Id, 1)
@@ -64,6 +69,14 @@ func TestManagedImageReservationQuote(t *testing.T) {
 	_, err = managedImageReservation("zero-img", token.Id, 1)
 	require.ErrorContains(t, err, "model price cannot be safely bounded")
 
+	// dall-e models rejected fail-closed (legacyDallePriceRatio can multiply price up to 3x)
+	_, err = managedImageReservation("dall-e-3", token.Id, 1)
+	require.ErrorContains(t, err, "model price cannot be safely bounded")
+
+	// tiered_expr image models rejected fail-closed
+	_, err = managedImageReservation("tiered-img", token.Id, 1)
+	require.ErrorContains(t, err, "model price cannot be safely bounded")
+
 	// Invalid image_count
 	_, err = managedImageReservation("seedream-5", token.Id, 0)
 	require.Error(t, err)
@@ -71,9 +84,7 @@ func TestManagedImageReservationQuote(t *testing.T) {
 	require.Error(t, err)
 
 	// HTTP handler QuoteManagedTextReservation with kind=image
-	bodyHash := hex.EncodeToString(sha256.New().Sum(nil))
 	validHash := fmt.Sprintf("%064x", 1)
-	_ = bodyHash
 	reqPayload := fmt.Sprintf(`{"nonce":"%032x","body_sha256":"%s","kind":"image","model":"seedream-5","token_id":%d,"image_count":3}`, 101, validHash, token.Id)
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -128,14 +139,17 @@ func TestManagedImageGenerationGuardAndPluginEndpoint(t *testing.T) {
 		return nonce
 	}
 
-	checkImage := func(nonce, rawBody string) error {
+	checkPath := func(path, nonce, rawBody string) error {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
-		c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(rawBody))
+		c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(rawBody))
 		c.Request.Header.Set("Content-Type", "application/json")
 		common.SetContextKey(c, constant.ContextKeyTokenId, token.Id)
 		c.Set(common.ClientRequestIdKey, nonce)
 		defer common.CleanupBodyStorage(c)
 		return enforceManagedReservation(c)
+	}
+	checkImage := func(nonce, rawBody string) error {
+		return checkPath("/v1/images/generations", nonce, rawBody)
 	}
 
 	// Valid image generation request
@@ -155,15 +169,95 @@ func TestManagedImageGenerationGuardAndPluginEndpoint(t *testing.T) {
 	nonceExtRef := issueImagePermit(203, rawExtRef, 1)
 	require.ErrorContains(t, checkImage(nonceExtRef, rawExtRef), "external image reference")
 
-	// Inline data URI reference image allowed
+	// Inline data URI reference image allowed (single string and 1-4 array)
 	smallPNG := "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte("fakepng"))
-	rawInlineRef := fmt.Sprintf(`{"model":"seedream-5","prompt":"edit","images":["%s"]}`, smallPNG)
-	nonceInlineRef := issueImagePermit(204, rawInlineRef, 1)
-	require.NoError(t, checkImage(nonceInlineRef, rawInlineRef))
+	rawInlineSingle := fmt.Sprintf(`{"model":"seedream-5","prompt":"edit","image":"%s"}`, smallPNG)
+	nonceInlineSingle := issueImagePermit(204, rawInlineSingle, 1)
+	require.NoError(t, checkImage(nonceInlineSingle, rawInlineSingle))
+
+	rawInlineArray := fmt.Sprintf(`{"model":"seedream-5","prompt":"edit","image":["%s","%s"]}`, smallPNG, smallPNG)
+	nonceInlineArray := issueImagePermit(205, rawInlineArray, 1)
+	require.NoError(t, checkImage(nonceInlineArray, rawInlineArray))
+
+	// Non-allowlisted top-level fields rejected fail-closed
+	disallowedBodies := []struct {
+		name string
+		body string
+	}{
+		{"sequential_image_generation", `{"model":"seedream-5","prompt":"cat","sequential_image_generation":"auto"}`},
+		{"layer_decomposition", `{"model":"seedream-5","prompt":"cat","layer_decomposition":true}`},
+		{"parameters", `{"model":"seedream-5","prompt":"cat","parameters":{"n":4}}`},
+		{"input_with_nested_url", `{"model":"seedream-5","prompt":"cat","input":{"image_url":"https://evil.example/a.png"}}`},
+		{"mask", `{"model":"seedream-5","prompt":"cat","mask":"https://evil.example/mask.png"}`},
+		{"images_plural", fmt.Sprintf(`{"model":"seedream-5","prompt":"edit","images":["%s"]}`, smallPNG)},
+	}
+	for idx, tc := range disallowedBodies {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			nonce := issueImagePermit(210+idx, tc.body, 1)
+			require.ErrorContains(t, checkImage(nonce, tc.body), "unsupported parameter")
+		})
+	}
+
+	// n boundary cases rejected
+	badNCases := []struct {
+		name string
+		body string
+	}{
+		{"zero", `{"model":"seedream-5","prompt":"cat","n":0}`},
+		{"negative", `{"model":"seedream-5","prompt":"cat","n":-1}`},
+		{"float", `{"model":"seedream-5","prompt":"cat","n":1.5}`},
+		{"string", `{"model":"seedream-5","prompt":"cat","n":"2"}`},
+		{"null", `{"model":"seedream-5","prompt":"cat","n":null}`},
+		{"over_max", `{"model":"seedream-5","prompt":"cat","n":17}`},
+	}
+	for idx, tc := range badNCases {
+		t.Run("bad_n_"+tc.name, func(t *testing.T) {
+			nonce := issueImagePermit(230+idx, tc.body, 16)
+			require.Error(t, checkImage(nonce, tc.body))
+		})
+	}
+
+	// Cross-path permit misuse rejected
+	t.Run("cross_path_text_permit_on_image_route", func(t *testing.T) {
+		raw := `{"model":"seedream-5","prompt":"cat","n":1}`
+		hash := sha256.Sum256([]byte(raw))
+		nonce := fmt.Sprintf("%032x", 250)
+		require.NoError(t, model.DB.Create(&model.ManagedReservation{
+			Nonce:        nonce,
+			TokenID:      token.Id,
+			Kind:         "text",
+			RequestPath:  "/v1/chat/completions",
+			Model:        "seedream-5",
+			BodySHA256:   hex.EncodeToString(hash[:]),
+			InputTokens:  1000,
+			OutputTokens: 16,
+			NativeQuota:  1000,
+			ExpiresAt:    time.Now().Add(time.Minute).Unix(),
+		}).Error)
+		require.ErrorContains(t, checkImage(nonce, raw), "managed permit path mismatch")
+	})
+
+	t.Run("cross_path_image_permit_on_chat_route", func(t *testing.T) {
+		raw := `{"model":"vision-model","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`
+		hash := sha256.Sum256([]byte(raw))
+		nonce := fmt.Sprintf("%032x", 251)
+		require.NoError(t, model.DB.Create(&model.ManagedReservation{
+			Nonce:       nonce,
+			TokenID:     token.Id,
+			Kind:        "image",
+			RequestPath: "/v1/images/generations",
+			Model:       "vision-model",
+			BodySHA256:  hex.EncodeToString(hash[:]),
+			ImageCount:  1,
+			NativeQuota: 1000,
+			ExpiresAt:   time.Now().Add(time.Minute).Unix(),
+		}).Error)
+		require.ErrorContains(t, checkPath("/v1/chat/completions", nonce, raw), "managed permit path mismatch")
+	})
 
 	// Price increase rejected
 	rawPrice := `{"model":"seedream-5","prompt":"a dog","n":1}`
-	noncePrice := issueImagePermit(205, rawPrice, 1)
+	noncePrice := issueImagePermit(260, rawPrice, 1)
 	require.NoError(t, model.UpdateOption("ModelPrice", `{"seedream-5":0.08}`))
 	require.ErrorContains(t, checkImage(noncePrice, rawPrice), "provider price increased")
 	require.NoError(t, model.UpdateOption("ModelPrice", `{"seedream-5":0.04}`))
@@ -179,7 +273,7 @@ func TestManagedImageGenerationGuardAndPluginEndpoint(t *testing.T) {
 	require.False(t, fallbackCalled)
 
 	// RelayTaskPluginEndpoint guard passes with valid permit and avoids double consumption in fallback
-	noncePlugin := issueImagePermit(206, rawOK, 2)
+	noncePlugin := issueImagePermit(261, rawOK, 2)
 	recPass := httptest.NewRecorder()
 	cPass, _ := gin.CreateTestContext(recPass)
 	cPass.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(rawOK))
@@ -194,6 +288,38 @@ func TestManagedImageGenerationGuardAndPluginEndpoint(t *testing.T) {
 	})
 	require.True(t, fallbackCalled)
 	require.NoError(t, secondGuardErr)
+
+	// RelayTaskPluginEndpoint hitting ProtocolOpenAIImage branch: blocks missing permit, passes valid permit into protocol handler
+	stubPinned := pluginruntime.PinnedEndpoint{
+		Protocol:   pluginruntime.ProtocolOpenAIImage,
+		Plugin:     &pluginruntime.LoadedPlugin{},
+		Generation: &pluginruntime.RoutingGeneration{},
+	}
+
+	recPinnedFail := httptest.NewRecorder()
+	cPinnedFail, _ := gin.CreateTestContext(recPinnedFail)
+	cPinnedFail.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(rawOK))
+	common.SetContextKey(cPinnedFail, constant.ContextKeyTokenId, token.Id)
+	cPinnedFail.Set(pluginruntime.ContextKeyPinnedEndpoint, stubPinned)
+	pinnedFallback := false
+	RelayTaskPluginEndpoint(cPinnedFail, func(c *gin.Context) { pinnedFallback = true })
+	require.Equal(t, http.StatusForbidden, recPinnedFail.Code)
+	require.False(t, pinnedFallback)
+
+	noncePinnedOK := issueImagePermit(262, rawOK, 2)
+	recPinnedOK := httptest.NewRecorder()
+	cPinnedOK, _ := gin.CreateTestContext(recPinnedOK)
+	cPinnedOK.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(rawOK))
+	cPinnedOK.Request.Header.Set("Content-Type", "application/json")
+	common.SetContextKey(cPinnedOK, constant.ContextKeyTokenId, token.Id)
+	cPinnedOK.Set(common.ClientRequestIdKey, noncePinnedOK)
+	cPinnedOK.Set(pluginruntime.ContextKeyPinnedEndpoint, stubPinned)
+	defer common.CleanupBodyStorage(cPinnedOK)
+	RelayTaskPluginEndpoint(cPinnedOK, func(c *gin.Context) { pinnedFallback = true })
+	require.False(t, pinnedFallback)
+	require.True(t, cPinnedOK.GetBool(managedReservationVerifiedKey))
+	require.Equal(t, http.StatusInternalServerError, recPinnedOK.Code)
+	require.Contains(t, recPinnedOK.Body.String(), "task_protocol_error")
 }
 
 func TestManagedChatMultimodalVisionGuard(t *testing.T) {
@@ -245,12 +371,24 @@ func TestManagedChatMultimodalVisionGuard(t *testing.T) {
 	nonceExt := issueChatPermit(303, rawExt, 10000, 16)
 	require.Error(t, checkChat(nonceExt, rawExt))
 
+	// Rejects single image exceeding 4 MiB (4 MiB + 1 byte)
+	oversizedDataURI := "data:image/png;base64," + base64.StdEncoding.EncodeToString(make([]byte, maxManagedImageDecodedBytes+1))
+	rawOversized := fmt.Sprintf(`{"model":"vision-model","max_tokens":16,"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"%s"}}]}]}`, oversizedDataURI)
+	nonceOversized := issueChatPermit(304, rawOversized, len(rawOversized)+10000, 16)
+	require.Error(t, checkChat(nonceOversized, rawOversized))
+
+	// Rejects base64 containing whitespace
+	whitespaceDataURI := "data:image/png;base64,cG5n Ynl0ZXM="
+	rawWhitespace := fmt.Sprintf(`{"model":"vision-model","max_tokens":16,"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"%s"}}]}]}`, whitespaceDataURI)
+	nonceWhitespace := issueChatPermit(305, rawWhitespace, 10000, 16)
+	require.Error(t, checkChat(nonceWhitespace, rawWhitespace))
+
 	// Rejects more than 8 images
 	var parts []string
 	for i := 0; i < 9; i++ {
 		parts = append(parts, fmt.Sprintf(`{"type":"image_url","image_url":{"url":"%s"}}`, smallDataURI))
 	}
 	rawTooMany := fmt.Sprintf(`{"model":"vision-model","max_tokens":16,"messages":[{"role":"user","content":[%s]}]}`, strings.Join(parts, ","))
-	nonceTooMany := issueChatPermit(304, rawTooMany, 100000, 16)
+	nonceTooMany := issueChatPermit(306, rawTooMany, 100000, 16)
 	require.Error(t, checkChat(nonceTooMany, rawTooMany))
 }

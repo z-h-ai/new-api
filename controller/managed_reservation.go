@@ -181,6 +181,9 @@ func managedImageReservation(name string, tokenID, imageCount int) (gin.H, error
 		return nil, err
 	}
 	billingModel := helper.ResolveBillingModelName(name)
+	if strings.HasPrefix(billingModel, "dall-e") || strings.HasPrefix(name, "dall-e") {
+		return nil, fmt.Errorf("model price cannot be safely bounded")
+	}
 	snapshot, err := model.GetModelPricingSnapshot([]string{billingModel})
 	if err != nil {
 		return nil, err
@@ -189,6 +192,9 @@ func managedImageReservation(name string, tokenID, imageCount int) (gin.H, error
 		return nil, fmt.Errorf("original model price unavailable")
 	}
 	entry := snapshot.Entries[0]
+	if entry.Effective["billing_setting.billing_mode"] == billing_setting.BillingModeTieredExpr {
+		return nil, fmt.Errorf("model price cannot be safely bounded")
+	}
 	modelPrice, ok := entry.Effective["ModelPrice"].(float64)
 	if !ok || modelPrice <= 0 || math.IsNaN(modelPrice) || math.IsInf(modelPrice, 0) {
 		return nil, fmt.Errorf("model price cannot be safely bounded")

@@ -567,7 +567,22 @@ func TestManagedTokenCannotBypassPermitViaOtherAuthenticatedRoutes(t *testing.T)
 			w := httptest.NewRecorder()
 			r.ServeHTTP(w, req)
 			require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+			require.Contains(t, w.Body.String(), "Managed token requires a bounded admission")
 			require.False(t, hit)
 		})
 	}
+
+	t.Run("POST /v1/images/generations with valid X-Polo-Request-Id is allowed", func(t *testing.T) {
+		hit := false
+		r := gin.New()
+		r.Use(RequestId(), TokenAuth())
+		r.POST("/v1/images/generations", func(c *gin.Context) { hit = true; c.Status(http.StatusOK) })
+		req := httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(`{}`))
+		req.Header.Set("Authorization", "Bearer sk-"+token.Key)
+		req.Header.Set("X-Polo-Request-Id", "0123456789abcdef0123456789abcdef")
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.True(t, hit)
+	})
 }
