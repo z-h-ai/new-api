@@ -2,6 +2,7 @@ package controller
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"github.com/QuantumNous/new-api/common"
@@ -11,23 +12,39 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"regexp"
+	"strings"
 	"time"
 )
+
+const (
+	managedReservationVerifiedKey = "managed_reservation_verified"
+	maxManagedVisionImages        = 8
+	maxManagedImageDecodedBytes   = 4 * 1024 * 1024
+	managedVisionTokensPerImage   = 4096
+)
+
+var inlineImageDataURIPattern = regexp.MustCompile(`^data:image/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$`)
 
 // Called before any upstream request. An unregistered token keeps its original
 // behavior; once root binds it to managed billing, every call needs a permit.
 func enforceManagedReservation(c *gin.Context) error {
+	if c.GetBool(managedReservationVerifiedKey) {
+		return nil
+	}
 	tokenID := common.GetContextKeyInt(c, constant.ContextKeyTokenId)
 	managed, err := model.RequiresManagedReservation(tokenID)
 	if err != nil {
 		return err
 	}
 	if !managed {
+		c.Set(managedReservationVerifiedKey, true)
 		return nil
 	}
 
 	nonce := c.GetString(common.ClientRequestIdKey)
-	if c.Request.Method != http.MethodPost || c.Request.URL.Path != "/v1/chat/completions" || c.Request.URL.RawQuery != "" || !common.IsValidClientRequestId(nonce) {
+	path := c.Request.URL.Path
+	if c.Request.Method != http.MethodPost || (path != "/v1/chat/completions" && path != "/v1/images/generations") || c.Request.URL.RawQuery != "" || !common.IsValidClientRequestId(nonce) {
 		return fmt.Errorf("managed request requires its original bounded permit")
 	}
 	var permit model.ManagedReservation
@@ -55,35 +72,71 @@ func enforceManagedReservation(c *gin.Context) error {
 	if common.Unmarshal(raw, &body) != nil {
 		return fmt.Errorf("invalid managed body")
 	}
-	messages, _ := body["messages"].([]any)
-	input := len(raw) + 256 + len(messages)*64
-	output, ok := body["max_tokens"].(float64)
-	completion, hasCompletion := body["max_completion_tokens"].(float64)
-	if ok && hasCompletion {
-		return fmt.Errorf("ambiguous managed output limit")
-	}
-	if hasCompletion {
-		output = completion
-		ok = true
-	}
-	countChoices := 1.0
-	if n, exists := body["n"]; exists {
-		var valid bool
-		countChoices, valid = n.(float64)
-		if !valid {
-			return fmt.Errorf("invalid choice count")
+
+	switch path {
+	case "/v1/chat/completions":
+		if permit.Kind != "" && permit.Kind != "text" {
+			return fmt.Errorf("managed permit kind mismatch")
 		}
+		imageCount, unsupported := inspectManagedChatInput(body)
+		messages, _ := body["messages"].([]any)
+		input := len(raw) + 256 + len(messages)*64 + imageCount*managedVisionTokensPerImage
+		output, ok := body["max_tokens"].(float64)
+		completion, hasCompletion := body["max_completion_tokens"].(float64)
+		if ok && hasCompletion {
+			return fmt.Errorf("ambiguous managed output limit")
+		}
+		if hasCompletion {
+			output = completion
+			ok = true
+		}
+		countChoices := 1.0
+		if n, exists := body["n"]; exists {
+			var valid bool
+			countChoices, valid = n.(float64)
+			if !valid {
+				return fmt.Errorf("invalid choice count")
+			}
+		}
+		if body["model"] != permit.Model || input > permit.InputTokens || !ok || output < 1 || math.Trunc(output) != output || countChoices < 1 || math.Trunc(countChoices) != countChoices || output*countChoices > float64(permit.OutputTokens) || unsupported {
+			return fmt.Errorf("managed request exceeds bounded text permit")
+		}
+		quote, err := managedTextReservation(permit.Model, tokenID, permit.InputTokens, permit.OutputTokens)
+		if err != nil {
+			return err
+		}
+		if quote["native_quota"].(int) > permit.NativeQuota {
+			return fmt.Errorf("provider price increased; obtain a new reservation")
+		}
+	case "/v1/images/generations":
+		if permit.Kind != "image" {
+			return fmt.Errorf("managed permit kind mismatch")
+		}
+		imageCount := 1.0
+		if n, exists := body["n"]; exists {
+			var valid bool
+			imageCount, valid = n.(float64)
+			if !valid {
+				return fmt.Errorf("invalid image count")
+			}
+		}
+		if body["model"] != permit.Model || imageCount < 1 || imageCount > 16 || math.Trunc(imageCount) != imageCount || int(imageCount) > permit.ImageCount || permit.ImageCount < 1 {
+			return fmt.Errorf("managed request exceeds bounded image permit")
+		}
+		if hasDisallowedImageReference(body) {
+			return fmt.Errorf("external image reference is not permitted for managed image generation")
+		}
+		quote, err := managedImageReservation(permit.Model, tokenID, permit.ImageCount)
+		if err != nil {
+			return err
+		}
+		if quote["native_quota"].(int) > permit.NativeQuota {
+			return fmt.Errorf("provider price increased; obtain a new reservation")
+		}
+	default:
+		return fmt.Errorf("managed request requires its original bounded permit")
 	}
-	if body["model"] != permit.Model || input > permit.InputTokens || !ok || output < 1 || math.Trunc(output) != output || countChoices < 1 || math.Trunc(countChoices) != countChoices || output*countChoices > float64(permit.OutputTokens) || unsupportedManagedInput(body) {
-		return fmt.Errorf("managed request exceeds bounded text permit")
-	}
-	quote, err := managedTextReservation(permit.Model, tokenID, permit.InputTokens, permit.OutputTokens)
-	if err != nil {
-		return err
-	}
-	if quote["native_quota"].(int) > permit.NativeQuota {
-		return fmt.Errorf("provider price increased; obtain a new reservation")
-	}
+
 	result := model.DB.Model(&model.ManagedReservation{}).Where("nonce = ? AND consumed = ? AND expires_at > ?", nonce, false, time.Now().Unix()).Update("consumed", true)
 	if result.Error != nil {
 		return result.Error
@@ -91,6 +144,7 @@ func enforceManagedReservation(c *gin.Context) error {
 	if result.RowsAffected != 1 {
 		return fmt.Errorf("managed permit already consumed")
 	}
+	c.Set(managedReservationVerifiedKey, true)
 	return nil
 }
 
@@ -99,49 +153,125 @@ func unsupportedManagedInput(value any) bool {
 	if !ok {
 		return true
 	}
+	_, unsupported := inspectManagedChatInput(body)
+	return unsupported
+}
+
+func inspectManagedChatInput(body map[string]any) (int, bool) {
+	if body == nil {
+		return 0, true
+	}
 	for _, key := range []string{"web_search_options", "google_search", "audio"} {
 		if _, exists := body[key]; exists {
-			return true
+			return 0, true
 		}
 	}
 	if modalities, exists := body["modalities"]; exists {
 		list, ok := modalities.([]any)
 		if !ok || len(list) != 1 || list[0] != "text" {
-			return true
+			return 0, true
 		}
 	}
 	if tools, exists := body["tools"]; exists {
 		list, ok := tools.([]any)
 		if !ok {
-			return true
+			return 0, true
 		}
 		for _, tool := range list {
 			row, ok := tool.(map[string]any)
 			if !ok || row["type"] != "function" {
-				return true
+				return 0, true
 			}
 		}
 	}
 	messages, ok := body["messages"].([]any)
 	if !ok {
-		return true
+		return 0, true
 	}
+	imageCount := 0
 	for _, message := range messages {
 		row, ok := message.(map[string]any)
 		if !ok {
-			return true
+			return 0, true
 		}
 		if _, exists := row["audio"]; exists {
-			return true
+			return 0, true
 		}
 		if parts, ok := row["content"].([]any); ok {
 			for _, part := range parts {
 				value, ok := part.(map[string]any)
-				if !ok || value["type"] != "text" {
-					return true
+				if !ok {
+					return 0, true
+				}
+				switch value["type"] {
+				case "text":
+					continue
+				case "image_url":
+					imgObj, ok := value["image_url"].(map[string]any)
+					if !ok {
+						return 0, true
+					}
+					rawURL, ok := imgObj["url"].(string)
+					if !ok || !isValidBoundedInlineImage(rawURL) {
+						return 0, true
+					}
+					imageCount++
+					if imageCount > maxManagedVisionImages {
+						return 0, true
+					}
+				default:
+					return 0, true
 				}
 			}
 		}
 	}
+	return imageCount, false
+}
+
+func isValidBoundedInlineImage(rawURL string) bool {
+	if !inlineImageDataURIPattern.MatchString(rawURL) {
+		return false
+	}
+	idx := strings.Index(rawURL, ";base64,")
+	if idx < 0 {
+		return false
+	}
+	payload := rawURL[idx+len(";base64,"):]
+	decoded, err := base64.StdEncoding.DecodeString(payload)
+	if err != nil {
+		return false
+	}
+	return len(decoded) <= maxManagedImageDecodedBytes
+}
+
+func hasDisallowedImageReference(body map[string]any) bool {
+	for _, key := range []string{"image", "images"} {
+		val, exists := body[key]
+		if !exists || val == nil {
+			continue
+		}
+		switch typed := val.(type) {
+		case string:
+			if strings.TrimSpace(typed) == "" {
+				continue
+			}
+			if !isValidInlineImageDataPrefix(typed) {
+				return true
+			}
+		case []any:
+			for _, item := range typed {
+				s, ok := item.(string)
+				if !ok || !isValidInlineImageDataPrefix(s) {
+					return true
+				}
+			}
+		default:
+			return true
+		}
+	}
 	return false
+}
+
+func isValidInlineImageDataPrefix(raw string) bool {
+	return inlineImageDataURIPattern.MatchString(raw)
 }
